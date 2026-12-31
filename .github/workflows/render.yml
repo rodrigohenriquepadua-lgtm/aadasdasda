@@ -1,0 +1,160 @@
+name: Renderizar carro
+
+# Renderiza automaticamente toda pasta cars/<nome>/ que for alterada num push.
+# Também pode ser disparado à mão: Actions > Renderizar carro > Run workflow.
+
+on:
+  push:
+    paths:
+      - 'cars/**'
+  workflow_dispatch:
+    inputs:
+      car:
+        description: 'Pasta do carro, ex.: cars/meu-carro'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_VERSION: '5.3.0'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Descobrir quais carros renderizar
+        id: find
+        shell: bash
+        env:
+          CAR_INPUT: ${{ inputs.car }}
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            LIST="$CAR_INPUT"
+          else
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              BASE=HEAD~1
+            else
+              BASE="$BEFORE"
+            fi
+            LIST=$(git diff --name-only "$BASE" HEAD -- cars 2>/dev/null | grep -E '^cars/[^/]+/' | cut -d/ -f1,2 | sort -u || true)
+          fi
+
+          ITEMS=()
+          for d in $LIST; do
+            d="${d%/}"
+            if [ -f "$d/car.py" ]; then
+              ITEMS+=("$d")
+            else
+              echo "Pulando $d: não há car.py nela"
+            fi
+          done
+
+          if [ ${#ITEMS[@]} -eq 0 ]; then
+            echo "Nenhum carro para renderizar."
+            echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          M=$(printf '%s\n' "${ITEMS[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "Carros: $M"
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        car: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-numpy jq curl xz-utils \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 \
+            libsm6 libice6 libgl1 libegl1 libx11-6 libxext6
+
+      - name: Blender (do cache, ou baixa)
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+
+      - name: Baixar Blender
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          V="${BLENDER_VERSION%.*}"
+          URL="https://download.blender.org/release/Blender${V}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Baixando $URL"
+          curl -fL --retry 3 -o /tmp/blender.tar.xz "$URL"
+          mkdir -p ~/blender
+          tar -xJf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+          ~/blender/blender --version
+
+      - name: Ler render.env e preparar
+        shell: bash
+        env:
+          CAR: ${{ matrix.car }}
+        run: |
+          python3 - <<'PY'
+          import os
+          car = os.environ["CAR"]
+          cfg = {"LOOK": "studio", "STYLE": "paint", "VIEWS": "front,rear",
+                 "RES": "1600x900", "N": "24", "EXPORT": ""}
+          path = os.path.join(car, "render.env")
+          if os.path.exists(path):
+              for line in open(path, encoding="utf-8"):
+                  line = line.strip()
+                  if not line or line.startswith("#") or "=" not in line:
+                      continue
+                  k, v = line.split("=", 1)
+                  cfg[k.strip()] = v.strip().strip('"').strip("'")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              for k, v in cfg.items():
+                  f.write(f"{k}={v}\n")
+              f.write(f"CAR_DIR={car}\n")
+              f.write("ART={}\n".format(car.replace("/", "-")))
+          print("Configuração:", {k: v for k, v in cfg.items()})
+          PY
+
+      - name: Medir o carro (tem que dar ALL GOOD)
+        run: python3 scripts/measure.py "$CAR_DIR"
+
+      - name: Renderizar
+        run: |
+          export BLENDER="$HOME/blender/blender"
+          scripts/studio.sh "$CAR_DIR" "$VIEWS"
+          if [ ! -f "$CAR_DIR/pics/sheet.jpg" ]; then
+            echo "::error::Não saiu sheet.jpg. Veja o log acima."
+            exit 1
+          fi
+          ls -la "$CAR_DIR/pics"
+
+      - name: Guardar as imagens e o modelo
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART }}
+          if-no-files-found: warn
+          path: |
+            ${{ matrix.car }}/pics
+            ${{ matrix.car }}/*.glb
+            ${{ matrix.car }}/*.fbx
+            ${{ matrix.car }}/*.obj
+            ${{ matrix.car }}/*.stl
+            ${{ matrix.car }}/*.blend
