@@ -1,4 +1,3 @@
-```yaml
 name: Renderizar carro
 
 # Renderiza automaticamente toda pasta cars/<nome>/ que for alterada num push.
@@ -79,7 +78,6 @@ jobs:
       fail-fast: false
       matrix:
         car: ${{ fromJSON(needs.plan.outputs.matrix) }}
-
     steps:
       - uses: actions/checkout@v4
 
@@ -139,16 +137,13 @@ jobs:
         run: python3 scripts/measure.py "$CAR_DIR"
 
       - name: Renderizar
-        shell: bash
         run: |
           export BLENDER="$HOME/blender/blender"
           bash scripts/studio.sh "$CAR_DIR" "$VIEWS"
-
           if [ ! -f "$CAR_DIR/pics/sheet.jpg" ]; then
             echo "::error::Não saiu sheet.jpg. Veja o log acima."
             exit 1
           fi
-
           ls -la "$CAR_DIR/pics"
 
       - name: Guardar as imagens e o modelo
@@ -163,4 +158,3 @@ jobs:
             ${{ matrix.car }}/*.obj
             ${{ matrix.car }}/*.stl
             ${{ matrix.car }}/*.blend
-```
